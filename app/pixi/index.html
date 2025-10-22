@@ -1,0 +1,131 @@
+<!-- app/pixi/index.html (핵심만) -->
+<!DOCTYPE html>
+<html>
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <script src="https://cdn.jsdelivr.net/npm/pixi.js@7.x/dist/browser/pixi.min.js"></script>
+  <style>
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      background: transparent;
+      overflow: hidden;
+    }
+
+    /* ★ 투명 */
+    #stage {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+  </style>
+</head>
+
+<body>
+  <canvas id="stage"></canvas>
+  <script>
+    const RN = window.ReactNativeWebView;
+    const app = new PIXI.Application();        /** PIXI 앱 */
+    let char = null;                           /** 캐릭터 핸들 */
+    const enemies = new Map();                 /** 적 목록 */
+
+    const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+    const aabb = (ax, ay, aw, ah, bx, by, bw, bh) => !(ax + aw < bx || bx + bw < ax || ay + ah < by || by + bh < ay);
+
+    /** ★ 부팅: 사이즈/배경/기본 액터 생성 */
+    async function boot({ width = 300, height = 300, backgroundAlpha = 0, charPos = { x: 150, y: 250 }, enemySeeds = [] }) {
+      const cvs = document.getElementById('stage');
+      await app.init({ view: cvs, width, height, backgroundAlpha });   /** ★ 투명 BG */
+      app.renderer.roundPixels = true;
+      PIXI.settings.SCALE_MODE = PIXI.SCALE_MODES.NEAREST;
+
+      // 데모 텍스처(단색). 스프라이트시트 쓰면 AnimatedSprite로 교체 가능.
+      const mkTex = (color) => app.renderer.generateTexture(new PIXI.Graphics().rect(0, 0, 50, 50).fill(color));
+      const texChar = mkTex(0x66ccff);
+      const texEnemy = mkTex(0xff6699);
+
+      const makeActor = (texture, x, y, speed = 220) => {
+        const s = new PIXI.Sprite(texture);
+        s.anchor.set(0.5, 1); s.position.set(x, y);
+        app.stage.addChild(s);
+        const st = { vx: 0, vy: 0, speed };
+        app.ticker.add(t => {
+          const dt = t.deltaMS / 1000, len = Math.hypot(st.vx, st.vy), cap = st.speed * dt, k = len ? Math.min(1, cap / len) : 0;
+          const dx = st.vx * k, dy = st.vy * k;
+          if (dx || dy) { s.x = clamp(s.x + dx, 0, app.renderer.width); s.y = clamp(s.y + dy, 0, app.renderer.height); }
+        });
+        return { sprite: s, setDir: (vx, vy) => { st.vx = vx; st.vy = vy; }, setSpeed: v => st.speed = v, destroy: () => s.destroy() };
+      };
+
+      /** ★ 캐릭터/적 생성 */
+      char = makeActor(texChar, charPos.x, charPos.y, 260);
+      enemySeeds.forEach(e => {
+        const inst = makeActor(texEnemy, e.x ?? 135, e.y ?? 15, e.speed ?? 160);
+        enemies.set(String(e.id), inst);
+      });
+
+      /** 충돌 감지 → RN으로 브릿지 */
+      app.ticker.add(() => {
+        for (const [id, e] of enemies.entries()) {
+          if (aabb(char.sprite.x - 25, char.sprite.y - 50, 50, 50, e.sprite.x - 25, e.sprite.y - 50, 50, 50)) {
+            RN && RN.postMessage(JSON.stringify({ type: 'collide', id }));
+          }
+        }
+      });
+    }
+
+    /** 명령 수신 */
+    function onMessage(ev) {
+      try {
+        const msg = JSON.parse(ev.data);
+        switch (msg.type) {
+          case 'boot':            /* ★ 부팅 + 기본 생성 */
+            boot(msg.payload || {}); break;
+          case 'resize':
+            if (app.renderer) app.renderer.resize(msg.width, msg.height); break;
+          case 'char.setDir':
+            char?.setDir(msg.vx, msg.vy); break;
+          case 'char.stop':
+            char?.setDir(0, 0); break;
+          case 'enemy.spawn': {
+            const { id, x = 135, y = 15, speed = 160 } = msg;
+            // 데모 텍스처 재사용
+            const texEnemy = app.renderer.generateTexture(new PIXI.Graphics().rect(0, 0, 50, 50).fill(0xff6699));
+            const e = enemies.get(String(id));
+            if (!e) {
+              const inst = (() => {
+                const s = new PIXI.Sprite(texEnemy); s.anchor.set(0.5, 1); s.position.set(x, y);
+                app.stage.addChild(s);
+                const st = { vx: 0, vy: 0, speed };
+                app.ticker.add(t => {
+                  const dt = t.deltaMS / 1000, len = Math.hypot(st.vx, st.vy), cap = st.speed * dt, k = len ? Math.min(1, cap / len) : 0;
+                  const dx = st.vx * k, dy = st.vy * k; if (dx || dy) { s.x = clamp(s.x + dx, 0, app.renderer.width); s.y = clamp(s.y + dy, 0, app.renderer.height); }
+                });
+                return { sprite: s, setDir: (vx, vy) => { st.vx = vx; st.vy = vy; }, setSpeed: v => st.speed = v, destroy: () => s.destroy() };
+              })();
+              enemies.set(String(id), inst);
+            }
+            break;
+          }
+          case 'enemy.remove': {
+            const e = enemies.get(String(msg.id)); if (e) { e.destroy(); enemies.delete(String(msg.id)); }
+            break;
+          }
+          case 'enemy.chase': {
+            const e = enemies.get(String(msg.id)); if (!e) break;
+            const dx = char.sprite.x - e.sprite.x, dy = char.sprite.y - e.sprite.y, L = Math.hypot(dx, dy) || 1, spd = msg.speed ?? 160;
+            e.setDir((dx / L) * spd, (dy / L) * spd);
+            break;
+          }
+        }
+      } catch (_) { }
+    }
+    document.addEventListener('message', onMessage);
+    window.addEventListener('message', onMessage);
+  </script>
+</body>
+
+</html>
